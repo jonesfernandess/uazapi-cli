@@ -148,6 +148,7 @@ uazapi message find --chatid "555193667706@s.whatsapp.net" --limit 20
 uazapi message delete --id "554796187355:3EB07EB7F6267D2CE0DD3D"
 uazapi message react --number 555193667706 --id "554796187355:3EB07..." --text "👍"
 uazapi message edit --id "554796187355:3EB07..." --text "corrected text"
+# an edit gets a NEW message id — it does not update the original in place; see Webhooks below
 uazapi message download --id "554796187355:3EB07..."
 uazapi message download --id "554796187355:3EB07..." --mp3   # explicit MP3 for web <audio> playback of voice notes
 # NOTE: the file content comes back in a `base64Data` field, not `base64`
@@ -212,6 +213,16 @@ If you don't have a second recipient handy to test how a button/list tap arrives
 See `uazapi-api`'s "Button/list quick-reply tap" note (under Webhook) for the confirmed inbound payload shape (`buttonOrListid`/`vote`, and the bare-vs-composite `quoted` id gotcha) before writing a handler for it.
 
 See `uazapi-api`'s "Important Notes" for the real (flat, non-`{event,data}`) webhook payload shape and the `fromMe` sender-vs-chatid gotcha before writing a handler.
+
+To inspect how an **edited** message looks without standing up a webhook: send
+yourself a message, edit it in the WhatsApp app, then `uazapi message find
+--chat-id "<number>@s.whatsapp.net" --limit 5`. The edit shows up as a separate
+message with its own id and an `edited` field holding the *original's* bare
+`messageid` (a normal message has `"edited": ""`). Practical consequence for any
+handler you script: an edit is indistinguishable from a brand-new message unless
+you read `edited` — deduping by message id alone will process it twice. See
+`uazapi-api`'s "Message edit (inbound)" note (under Webhook) for the confirmed
+payload pair.
 
 ## Bulk Sending (Sender)
 

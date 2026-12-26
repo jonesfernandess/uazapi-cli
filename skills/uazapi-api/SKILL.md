@@ -260,7 +260,7 @@ the confirmed inbound payload shape once the recipient taps a choice.
 |--------|----------|------|
 | POST | `/message/delete` | `{ id: str }` — full ID |
 | POST | `/message/download` | `{ id: str, return_base64?: bool, generate_mp3?: bool, return_link?: bool, transcribe?: bool, openai_apikey?: str }` — response: `{ fileURL, mimetype, base64Data?, transcription? }`. **The base64 field is named `base64Data`, not `base64`** — a common integration bug is checking `response.base64` (always `undefined`) and treating every download as failed |
-| POST | `/message/edit` | `{ id: str, text: str }` |
+| POST | `/message/edit` | `{ id: str, text: str }` — sending an edit; for the RECEIVING side (the `edited` field on inbound webhooks) see the Webhook section's "Message edit (inbound)" note |
 | POST | `/message/react` | `{ number: str, id: str, text: str }` — empty string removes reaction |
 | POST | `/message/markread` | `{ id: [str] }` — array of full IDs |
 | POST | `/message/presence` | `{ number: str, presence: "composing" \| "recording" \| "paused", delay?: int }` |
@@ -439,6 +439,9 @@ Available events: `messages` · `connection` · `presence` · `group` · `chat` 
 **Incoming webhook event payload — confirmed against a real production integration** (this differs from the generic `{event, instance, data}` shape you might expect from the docs page — the actual delivery is flat):
 ```
 {
+  BaseUrl: string,         // the instance's own API base URL (e.g. "https://nuvtex.uazapi.com") — note the capitalized key
+  EventType: string,       // "messages" for an inbound/outbound message event — capitalized key, NOT `event`
+  chatSource: string,
   owner: string,           // ⚠️ the INSTANCE's own number (e.g. "554796187355") — NOT a resource/group owner, see gotcha below
   instanceName: string,   // instance name
   token: string,           // this instance's own token, echoed back — use it to identify which instance/account the webhook belongs to when you run one shared endpoint for many instances
@@ -452,24 +455,47 @@ Available events: `messages` · `connection` · `presence` · `group` · `chat` 
     ...
   },
   message: {
-    messageid: string,     // (or `id`) — matches the id returned by the /send/* call for that message
+    id: string,            // the COMPOSITE `{owner}:{messageid}` form — this is the id to store/reply/react with
+    messageid: string,     // the BARE short id (e.g. "3A40A04655D8BD2F9164") — matches the id returned by the /send/* call for that message
     chatid: string,        // number@s.whatsapp.net (or id@g.us for groups), or an @lid value — see gotcha below
+    chatlid?: string,      // the chat's @lid counterpart, when one exists
     sender: string,        // may be an @lid JID, not a phone number
     sender_pn: string,     // dedicated phone-number field — prefer this over `sender`/`chatid` for the OTHER party, EXCEPT on fromMe (see below)
+    sender_lid?: string,
+    senderName?: string,   // sender's display name
     owner: string,         // same instance-number field again
     fromMe: bool,
     isGroup: bool,
+    groupName?: string,
     type: string,          // often generic "media" — real kind is in mediaType
+    messageType?: string,  // the WhatsApp-level type, e.g. "Conversation", "ButtonsResponseMessage"
     mediaType?: string,    // ptt/audio/image/video/document/sticker
     text?: string,
-    body?: string,
     content?: string,
-    caption?: string,
-    timestamp: int,        // seconds or ms — check magnitude (>1e12 = ms)
+    edited: string,        // "" on a normal message; the ORIGINAL message's bare `messageid` on an edit — see "Message edit (inbound)" below
+    quoted: string,        // bare `messageid` of the quoted/replied-to message — see gotcha below
+    reaction: string,
+    vote: string,          // also carries a tapped button/list choice's display text — see below
+    buttonOrListid: string,
+    convertOptions: string,
+    pinned?: bool,
+    status?: string,       // Queued / Sent / Delivered / Read / Failed ...
+    source?: string,       // originating platform
+    wasSentByApi?: bool,   // true when this instance's own /send/* call produced it — also available as the `wasSentByApi` webhook excludeMessages filter
+    track_id?: string,
+    track_source?: string,
+    messageTimestamp: int, // ms since epoch (e.g. 1789861845000) — this is the field production payloads carry
     ...
   }
 }
 ```
+
+> An earlier revision of this block listed `timestamp`, `body` and `caption` on
+> `message`. A later raw-payload capture (plus the repo's own
+> `uazapi-openapi.json` `Message` schema) shows `messageTimestamp` and no
+> `body`/`caption` key. Read defensively — prefer `messageTimestamp ?? timestamp`
+> and check magnitude (`> 1e12` = ms) until this is re-confirmed on your own
+> instance/plan.
 
 **Gotcha — the top-level, `chat.owner`, and `message.owner` fields are all the
 same thing: the WhatsApp instance/account's own number**, confirmed identical
@@ -524,6 +550,59 @@ reconstruct it yourself: `` `${message.owner}:${message.quoted}` ``.
 Confirmed missing this reconstruction step causes "find quoted message"
 lookups to silently return nothing on every reply, even though the parent
 message is in fact on file.
+
+**Message edit (inbound) — confirmed against two consecutive production
+payloads.** When a user edits a message they already sent, the edit does NOT
+arrive as an update to the original. It arrives as a **brand-new `messages`
+event with its own `messageid`**, carrying the full new text. `messageType`
+stays `"Conversation"` and `type` stays `"text"` — there is no edit-specific
+message/protocol type on this event. The only signal is the `message.edited`
+field:
+
+- normal message → `"edited": ""` (empty string, always present)
+- edit → `"edited"` holds the **original message's bare `messageid`** (same
+  bare, non-composite form as `quoted` — reconstruct with
+  `` `${message.owner}:${message.edited}` `` to look the original up)
+
+Observed pair, 7 seconds apart:
+
+```jsonc
+// original
+{ "messageid": "3A40A04655D8BD2F9164", "text": "22,00 torta pic",
+  "edited": "", "messageTimestamp": 1789861845000 }
+
+// the edit — new messageid, new event
+{ "messageid": "3AA7FE709C07B8266BA8", "text": "22,00 torta pix",
+  "edited": "3A40A04655D8BD2F9164", "messageTimestamp": 1789861852000 }
+```
+
+**Gotcha — dedupe-by-`messageid` is structurally blind to edits.** The standard
+inbound dedupe (see Important Notes below, on deduping the `fromMe` echo) keys
+off `message.messageid`/`message.id`; an edit has a *different* id, so it sails
+straight through and looks like a completely new message. Any handler with a
+side effect — create a record, book an expense, open a ticket, reply to the
+user — fires **twice** when someone fixes a typo. WhatsApp allows editing for
+roughly 15 minutes, so the edit can land long after the original was processed
+*and* answered. To handle it: branch on `edited !== ""` before your normal
+new-message path, resolve the original by its bare id, and update-in-place
+instead of inserting.
+
+The OpenAPI `Message` schema does carry `edited`, but describes it as
+"Histórico de edições da mensagem" — production shows it is not a history, just
+the single original `messageid`.
+
+Scope of this evidence: the observed pair was one edit on one chat; it does not
+establish whether `fromMe: true` (edits made from the linked phone or via
+`POST /message/edit`) behaves identically. `POST /message/edit` is documented to
+generate a new id for the edited message too, which is consistent — but verify
+the direction you actually depend on.
+
+**The events list above is the short set.** `uazapi-openapi.json` documents
+more, notably `messages_update` (fired for deletes and status changes) plus
+`history`, `newsletter_messages`, `call`, `contacts`, `groups`, `labels`,
+`chats`, `chat_labels`, `blocks`, `sender`. An inbound edit arrives on
+`messages`, not `messages_update` — but if you subscribe only to `messages`
+you will miss delete/status updates entirely.
 
 ---
 
@@ -630,6 +709,6 @@ The `message` object uses `type` as the discriminator: `"text"`, `"image"`, `"vi
 - `POST /message/download` returns the file content in a field named **`base64Data`**, not `base64`. Reading `response.base64` silently returns `undefined` on every call, which reads as "download always fails" — confirmed against a real production integration where this was the entire bug behind "can't play received audio"
 - Voice notes (`ptt`/`audio` messages): `generate_mp3` defaults to `true` server-side (mp3 out), but pass it explicitly if a caller elsewhere in your stack might flip it — raw `ogg/opus` has no decoder in Safari/iOS/WebKit `<audio>`, so a web player would show `0:00 / 0:00` and refuse to play
 - **`fromMe` webhook events (message sent from the linked phone/app itself, not via the API): `sender`/`sender_pn` identify the WhatsApp account owner (whoever sent it), NOT the other party in the chat.** The conversation partner is only available via `message.chatid` / `chat.phone`. Resolving "who is this message with" using `sender_pn` (the normally-correct field for inbound messages) silently attaches every app-sent message to the account owner's own contact/conversation instead of the real recipient — confirmed against a real integration where messages sent from the phone app all landed in a "chat with myself" thread instead of the actual contact. When building any inbound-message handler: branch the phone/JID resolution on `fromMe` — use `chatid`/`chat.phone` when true, `sender_pn`/`sender` when false.
-- Webhooks fire for **both** directions: a message sent through your own API call to `/send/*` also arrives back through the webhook as a `fromMe: true` event (an echo), in addition to messages actually typed into the linked phone's WhatsApp app. If you already record the message when your code calls `/send/*`, dedupe the `fromMe` webhook echo against it — `message.messageid`/`message.id` matches the `id` your `/send/*` call got back in its response. There's no dedicated event field to tell "echo of my own API send" apart from "sent from the phone app"; both look identical (`fromMe: true`) and only the dedupe-by-id (or absence thereof) distinguishes them.
+- Webhooks fire for **both** directions: a message sent through your own API call to `/send/*` also arrives back through the webhook as a `fromMe: true` event (an echo), in addition to messages actually typed into the linked phone's WhatsApp app. If you already record the message when your code calls `/send/*`, dedupe the `fromMe` webhook echo against it — `message.messageid`/`message.id` matches the `id` your `/send/*` call got back in its response. There's no dedicated event field to tell "echo of my own API send" apart from "sent from the phone app"; both look identical (`fromMe: true`) and only the dedupe-by-id (or absence thereof) distinguishes them. **Note the limit of this dedupe: it cannot detect an edited message**, which arrives as a new event with a new id — check `message.edited` as well, see the Webhook section's "Message edit (inbound)" note.
 - **The JID(LID)-vs-PN field duality is systemic across the whole API, not just messages.** Confirmed on both the messages webhook (`sender`/`sender_pn`) and `/group/info` (`OwnerJID`/`OwnerPN`, `Participants[].JID`/`PhoneNumber`) — WhatsApp's LID privacy rollout means any field literally named `JID` (or ending in `JID` without a `PN` counterpart) may be a non-dialable LID (`...@lid`), not a phone number. Whenever you need an actual phone number — to look up a user in your own DB, to call `/chat/check`, or to send a DM — use the sibling field ending in `PN`/`PhoneNumber`, never the raw `JID`. Assume any new endpoint returning identity info follows the same pattern until proven otherwise.
 - **`/group/*` and invite-code request bodies use lowercase `groupjid`/`invitecode`**, not the `groupJid`/`inviteCode` casing you'd guess from the rest of the API (confirmed against the OpenAPI schema for every group/invite endpoint). The backend looks like a Go service and case-insensitive JSON unmarshaling may paper over the mismatch, but don't rely on that — use the documented lowercase key.
