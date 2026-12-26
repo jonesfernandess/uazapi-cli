@@ -7,12 +7,22 @@ import chalk from "chalk";
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 type OpenAPISpec = {
+  info?: { version?: string };
   paths: Record<string, Record<string, OpenAPIOperation>>;
+  components?: Record<string, Record<string, unknown>>;
+};
+
+type ApiVersion = "v1" | "v2";
+
+type LoadedSpec = {
+  api: ApiVersion;
+  spec: OpenAPISpec;
 };
 
 type OpenAPIOperation = {
   summary?: string;
   description?: string;
+  operationId?: string;
   tags?: string[];
   parameters?: OpenAPIParameter[];
   requestBody?: {
@@ -22,13 +32,17 @@ type OpenAPIOperation = {
       };
     };
   };
+  /** Só na v2: rota(s) v1 equivalentes e o que mudou no contrato. */
+  "x-uazapi"?: { routes?: string[]; changes?: string[] };
 };
 
 type OpenAPIParameter = {
   name: string;
   in: string;
   required?: boolean;
+  description?: string;
   schema?: { type?: string; enum?: string[] };
+  $ref?: string;
 };
 
 type SchemaProp = {
@@ -41,12 +55,18 @@ type SchemaProp = {
 type OpenAPISchema = {
   properties?: Record<string, SchemaProp>;
   required?: string[];
+  $ref?: string;
+  allOf?: OpenAPISchema[];
+  oneOf?: OpenAPISchema[];
+  anyOf?: OpenAPISchema[];
 };
 
 type EndpointMatch = {
+  api: ApiVersion;
   method: string;
   path: string;
   op: OpenAPIOperation;
+  spec: OpenAPISpec;
 };
 
 type GuideSection = {
@@ -56,10 +76,87 @@ type GuideSection = {
 
 // ─── Loaders ──────────────────────────────────────────────────────────────────
 
-function loadSpec(): OpenAPISpec {
+/** v1 = rotas por instância (só header `token`); v2 = rotas por inbox (`token` + `inboxid`). */
+const SPEC_FILES: { api: ApiVersion; file: string }[] = [
+  { api: "v1", file: "uazapi-openapi.json" },
+  { api: "v2", file: "uazapi-v2-openapi.json" },
+];
+
+function loadSpecs(only?: ApiVersion): LoadedSpec[] {
   const dir = dirname(fileURLToPath(import.meta.url));
-  const specPath = resolve(dir, "../../uazapi-openapi.json");
-  return JSON.parse(readFileSync(specPath, "utf-8")) as OpenAPISpec;
+  const loaded: LoadedSpec[] = [];
+  for (const { api, file } of SPEC_FILES) {
+    if (only && api !== only) continue;
+    const specPath = resolve(dir, "../..", file);
+    if (!existsSync(specPath)) continue; // instalação antiga sem a spec v2
+    loaded.push({ api, spec: JSON.parse(readFileSync(specPath, "utf-8")) as OpenAPISpec });
+  }
+  if (loaded.length === 0) throw new Error("nenhuma spec OpenAPI encontrada (rode `npm run update-specs`)");
+  return loaded;
+}
+
+// ─── $ref / allOf / oneOf ─────────────────────────────────────────────────────
+
+/** Resolve um `$ref` local (`#/components/...`). Ref externa ou quebrada volta como está. */
+function deref<T>(spec: OpenAPISpec, node: T): T {
+  let current: unknown = node;
+  for (let hops = 0; hops < 10; hops++) {
+    const ref = (current as { $ref?: string } | undefined)?.$ref;
+    if (!ref || !ref.startsWith("#/")) break;
+    let target: unknown = spec;
+    for (const key of ref.slice(2).split("/")) {
+      target = (target as Record<string, unknown> | undefined)?.[key.replace(/~1/g, "/").replace(/~0/g, "~")];
+    }
+    if (!target) break;
+    current = target;
+  }
+  return current as T;
+}
+
+/** Achata o schema do corpo em `properties` + `required`.
+ *  allOf soma tudo; oneOf/anyOf (variantes) junta os campos e só exige o que todas exigem. */
+function flattenSchema(spec: OpenAPISpec, raw: OpenAPISchema | undefined, depth = 0): OpenAPISchema {
+  const schema = deref(spec, raw);
+  if (!schema || depth > 6) return {};
+  const properties: Record<string, SchemaProp> = {};
+  const required = new Set<string>(schema.required ?? []);
+
+  for (const [name, prop] of Object.entries(schema.properties ?? {})) {
+    properties[name] = deref(spec, prop as SchemaProp & { $ref?: string });
+  }
+  for (const part of schema.allOf ?? []) {
+    const flat = flattenSchema(spec, part, depth + 1);
+    Object.assign(properties, flat.properties);
+    for (const r of flat.required ?? []) required.add(r);
+  }
+  const variants = schema.oneOf ?? schema.anyOf;
+  if (variants?.length) {
+    const flats = variants.map((v) => flattenSchema(spec, v, depth + 1));
+    for (const flat of flats) {
+      for (const [name, prop] of Object.entries(flat.properties ?? {})) {
+        properties[name] ??= prop;
+      }
+    }
+    const common = flats
+      .map((f) => new Set(f.required ?? []))
+      .reduce((acc, set) => new Set([...acc].filter((x) => set.has(x))));
+    for (const r of common) required.add(r);
+  }
+  return { properties, required: [...required] };
+}
+
+function resolvedParams(spec: OpenAPISpec, op: OpenAPIOperation): OpenAPIParameter[] {
+  return (op.parameters ?? []).map((p) => deref(spec, p));
+}
+
+function bodySchema(match: EndpointMatch): OpenAPISchema | undefined {
+  const raw = match.op.requestBody?.content?.["application/json"]?.schema;
+  return raw ? flattenSchema(match.spec, raw) : undefined;
+}
+
+/** Rotas v1 que a operação v2 substitui (ex.: POST /chats/presence ← POST /message/presence). */
+function v1Equivalents(op: OpenAPIOperation): string[] {
+  return op["x-uazapi"]?.routes ?? [];
 }
 
 /** Loads and concatenates all SKILL.md files found under skills/*\/SKILL.md */
@@ -130,23 +227,31 @@ function guideExcerpt(section: GuideSection, query: string, maxLines = 6): strin
 
 // ─── Spec search ──────────────────────────────────────────────────────────────
 
-function searchSpec(spec: OpenAPISpec, query: string): EndpointMatch[] {
+const HTTP_METHODS = new Set(["get", "post", "put", "patch", "delete"]);
+
+function searchSpecs(specs: LoadedSpec[], query: string): EndpointMatch[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const results: EndpointMatch[] = [];
 
-  for (const [path, methods] of Object.entries(spec.paths)) {
-    for (const [method, op] of Object.entries(methods)) {
-      const combined = [
-        path,
-        op.summary ?? "",
-        op.description ?? "",
-        ...(op.tags ?? []),
-      ]
-        .join(" ")
-        .toLowerCase();
+  for (const { api, spec } of specs) {
+    for (const [path, methods] of Object.entries(spec.paths)) {
+      for (const [method, op] of Object.entries(methods)) {
+        if (!HTTP_METHODS.has(method)) continue; // ex.: `parameters` no nível da rota
+        const combined = [
+          api,
+          path,
+          op.operationId ?? "",
+          op.summary ?? "",
+          op.description ?? "",
+          ...(op.tags ?? []),
+          ...v1Equivalents(op),
+        ]
+          .join(" ")
+          .toLowerCase();
 
-      if (matchesAll(combined, words)) {
-        results.push({ method: method.toUpperCase(), path, op });
+        if (matchesAll(combined, words)) {
+          results.push({ api, method: method.toUpperCase(), path, op, spec });
+        }
       }
     }
   }
@@ -159,7 +264,8 @@ function searchSpec(spec: OpenAPISpec, query: string): EndpointMatch[] {
 function collectTags(spec: OpenAPISpec): Map<string, number> {
   const counts = new Map<string, number>();
   for (const methods of Object.values(spec.paths)) {
-    for (const op of Object.values(methods)) {
+    for (const [method, op] of Object.entries(methods)) {
+      if (!HTTP_METHODS.has(method)) continue;
       for (const tag of op.tags ?? []) {
         counts.set(tag, (counts.get(tag) ?? 0) + 1);
       }
@@ -198,8 +304,14 @@ function bodyLines(schema: OpenAPISchema): string[] {
 
 function paramLines(params: OpenAPIParameter[]): string[] {
   const lines: string[] = [];
+  const header = params.filter((p) => p.in === "header");
   const path = params.filter((p) => p.in === "path");
   const query = params.filter((p) => p.in === "query");
+
+  if (header.length)
+    lines.push(
+      `  headers       : ${header.map((p) => `${p.name}${p.required ? "*" : ""}`).join("  ")}`
+    );
 
   if (path.length)
     lines.push(
@@ -228,12 +340,15 @@ function printEndpoints(matches: EndpointMatch[], query: string): void {
 
   console.log(chalk.bold(`\n${matches.length} endpoint(s) para "${query}"\n`));
 
-  for (const { method, path, op } of matches) {
+  for (const match of matches) {
+    const { api, method, path, op } = match;
     const color = methodColor(method);
     const tags = op.tags?.join(", ") ?? "";
 
     console.log(chalk.dim("─".repeat(64)));
-    process.stdout.write(`${color.bold(`[${method}]`)} ${chalk.bold(path)}`);
+    process.stdout.write(
+      `${api === "v2" ? chalk.magenta.bold("v2 ") : chalk.dim("v1 ")}${color.bold(`[${method}]`)} ${chalk.bold(path)}`
+    );
     if (tags) process.stdout.write(chalk.dim(`  · ${tags}`));
     console.log();
 
@@ -248,13 +363,20 @@ function printEndpoints(matches: EndpointMatch[], query: string): void {
       }
     }
 
-    if (op.parameters?.length) {
-      for (const l of paramLines(op.parameters)) console.log(l);
+    const params = resolvedParams(match.spec, op);
+    if (params.length) {
+      for (const l of paramLines(params)) console.log(l);
     }
 
-    const schema = op.requestBody?.content?.["application/json"]?.schema;
+    const schema = bodySchema(match);
     if (schema) {
-      for (const l of bodyLines(schema as OpenAPISchema)) console.log(l);
+      for (const l of bodyLines(schema)) console.log(l);
+    }
+
+    const v1 = v1Equivalents(op);
+    if (v1.length) console.log(chalk.dim(`  substitui (v1): ${v1.join(", ")}`));
+    for (const change of op["x-uazapi"]?.changes ?? []) {
+      console.log(chalk.dim(`  mudou        : ${change.slice(0, 200)}`));
     }
 
     console.log();
@@ -304,12 +426,11 @@ function toJson(
   query: string,
   pretty: boolean
 ): void {
-  const endpointMatches = endpoints.map(({ method, path, op }) => {
-    const schema = op.requestBody?.content?.["application/json"]?.schema as
-      | OpenAPISchema
-      | undefined;
+  const endpointMatches = endpoints.map((match) => {
+    const { api, method, path, op } = match;
+    const schema = bodySchema(match);
 
-    const parameters = (op.parameters ?? []).map((p) => ({
+    const parameters = resolvedParams(match.spec, op).map((p) => ({
       name: p.name,
       in: p.in,
       required: Boolean(p.required),
@@ -336,14 +457,19 @@ function toJson(
         }
       : undefined;
 
+    const v1 = v1Equivalents(op);
     return {
+      api,
       method,
       path,
+      operationId: op.operationId,
       tags: op.tags ?? [],
       summary: op.summary,
       description: op.description ?? undefined,
       parameters: parameters.length ? parameters : undefined,
       requestBody,
+      replacesV1: v1.length ? v1 : undefined,
+      changesFromV1: op["x-uazapi"]?.changes,
     };
   });
 
@@ -364,15 +490,16 @@ function toJson(
 
 // ─── --list mode ──────────────────────────────────────────────────────────────
 
-function printList(spec: OpenAPISpec, skillSections: GuideSection[], asJson: boolean): void {
-  const tags = collectTags(spec);
+function printList(specs: LoadedSpec[], skillSections: GuideSection[], asJson: boolean): void {
   const sectionNames = skillSections.map((s) => s.name);
 
   if (asJson) {
     console.log(
       JSON.stringify(
         {
-          api_tags: Array.from(tags.entries()).map(([tag, count]) => ({ tag, endpoints: count })),
+          api_tags: specs.flatMap(({ api, spec }) =>
+            Array.from(collectTags(spec).entries()).map(([tag, count]) => ({ api, tag, endpoints: count }))
+          ),
           guide_sections: sectionNames,
         },
         null,
@@ -382,9 +509,12 @@ function printList(spec: OpenAPISpec, skillSections: GuideSection[], asJson: boo
     return;
   }
 
-  console.log(chalk.bold("\nTags da API (use como query):\n"));
-  for (const [tag, count] of tags.entries()) {
-    console.log(`  ${chalk.cyan(tag)} ${chalk.dim(`(${count} endpoints)`)}`);
+  for (const { api, spec } of specs) {
+    const label = api === "v2" ? "v2 — por inbox, headers token + inboxid" : "v1 — por instância, header token";
+    console.log(chalk.bold(`\nTags da API ${label} · ${spec.info?.version ?? "?"} (use como query):\n`));
+    for (const [tag, count] of collectTags(spec).entries()) {
+      console.log(`  ${chalk.cyan(tag)} ${chalk.dim(`(${count} endpoints)`)}`);
+    }
   }
 
   console.log(chalk.bold("\nSeções do guia (use com --section):\n"));
@@ -430,6 +560,7 @@ export function registerSearchDocsCommand(program: Command): void {
     .option("--pretty", "Pretty-print JSON (implica --json)")
     .option("--list", "Lista tags da API e seções do guia disponíveis")
     .option("--section <nome>", "Retorna seção completa do guia pelo nome")
+    .option("--api <versao>", "Só uma versão da API: v1 (por instância) ou v2 (por inbox)")
     .action(
       (
         query: string | undefined,
@@ -438,17 +569,22 @@ export function registerSearchDocsCommand(program: Command): void {
           pretty?: boolean;
           list?: boolean;
           section?: string;
+          api?: string;
         }
       ) => {
         try {
           const asJson = Boolean(options.json || options.pretty);
-          const spec = loadSpec();
+          const only = options.api?.toLowerCase();
+          if (only && only !== "v1" && only !== "v2") {
+            throw new Error(`--api aceita v1 ou v2 (recebido: ${options.api})`);
+          }
+          const specs = loadSpecs(only as ApiVersion | undefined);
           const skillContent = loadAllSkills();
           const skillSections = parseSkillSections(skillContent);
 
           // --list: discovery mode
           if (options.list) {
-            printList(spec, skillSections, asJson);
+            printList(specs, skillSections, asJson);
             return;
           }
 
@@ -469,7 +605,7 @@ export function registerSearchDocsCommand(program: Command): void {
             process.exit(1);
           }
 
-          const endpoints = searchSpec(spec, query);
+          const endpoints = searchSpecs(specs, query);
           const guide = searchGuide(skillSections, query);
 
           if (asJson) {

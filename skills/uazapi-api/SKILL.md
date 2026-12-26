@@ -1,6 +1,6 @@
 ---
 name: uazapi-api
-description: UAZAPI REST API reference for building WhatsApp integrations and agents. Complete endpoint contracts — method, URL, headers, request body fields (types, required/optional, valid values), and response shapes. Enough to implement in any language or framework.
+description: UAZAPI REST API reference for building WhatsApp integrations and agents (API 3.1.8 — v1 instance routes and v2 inbox routes with the `inboxid` header). Complete endpoint contracts — method, URL, headers, request body fields (types, required/optional, valid values), and response shapes. Enough to implement in any language or framework.
 version: 1.0.0
 author: Jones Fernandes
 license: MIT
@@ -14,6 +14,14 @@ metadata:
 # UAZAPI REST API — Integration Reference
 
 Complete API contracts for building WhatsApp integrations. Covers authentication, endpoint contracts, request/response shapes, and critical rules.
+
+> **Two API generations run on the same server (3.1.8, Dec/2026).** Everything
+> below is **v1** (per-instance routes: `/send/text`, `/message/presence`…,
+> header `token` only) and keeps working. **v2** (per-inbox routes: `/messages`,
+> `/chats/presence`…, headers `token` **and** `inboxid`) is documented in the
+> "API v2 (per inbox)" section near the end. A route that answers
+> `400 "Falta o header inboxid"` is a v2 route. `uazapi search-docs` searches
+> both and tags each hit `v1`/`v2`.
 
 ## Base URL and Authentication
 
@@ -260,10 +268,10 @@ the confirmed inbound payload shape once the recipient taps a choice.
 |--------|----------|------|
 | POST | `/message/delete` | `{ id: str }` — full ID |
 | POST | `/message/download` | `{ id: str, return_base64?: bool, generate_mp3?: bool, return_link?: bool, transcribe?: bool, openai_apikey?: str }` — response: `{ fileURL, mimetype, base64Data?, transcription? }`. **The base64 field is named `base64Data`, not `base64`** — a common integration bug is checking `response.base64` (always `undefined`) and treating every download as failed |
-| POST | `/message/edit` | `{ id: str, text: str }` |
+| POST | `/message/edit` | `{ id: str, text: str }` — sending an edit; for the RECEIVING side (the `edited` field on inbound webhooks) see the Webhook section's "Message edit (inbound)" note |
 | POST | `/message/react` | `{ number: str, id: str, text: str }` — empty string removes reaction |
 | POST | `/message/markread` | `{ id: [str] }` — array of full IDs |
-| POST | `/message/presence` | `{ number: str, presence: "composing" \| "recording" \| "paused", delay?: int }` |
+| POST | `/message/presence` | `{ number: str, presence: "composing" \| "recording" \| "paused", delay?: int }` — v2: `POST /chats/presence`, see "API v2 (per inbox)" |
 | POST | `/message/pin` | `{ id: str, duration: int }` — days: 1, 7, 30; 0 to unpin |
 | GET | `/message/async` | — list async queue |
 | DELETE | `/message/async` | — clear async queue |
@@ -439,6 +447,9 @@ Available events: `messages` · `connection` · `presence` · `group` · `chat` 
 **Incoming webhook event payload — confirmed against a real production integration** (this differs from the generic `{event, instance, data}` shape you might expect from the docs page — the actual delivery is flat):
 ```
 {
+  BaseUrl: string,         // the instance's own API base URL (e.g. "https://nuvtex.uazapi.com") — note the capitalized key
+  EventType: string,       // "messages" for an inbound/outbound message event — capitalized key, NOT `event`
+  chatSource: string,
   owner: string,           // ⚠️ the INSTANCE's own number (e.g. "554796187355") — NOT a resource/group owner, see gotcha below
   instanceName: string,   // instance name
   token: string,           // this instance's own token, echoed back — use it to identify which instance/account the webhook belongs to when you run one shared endpoint for many instances
@@ -452,24 +463,47 @@ Available events: `messages` · `connection` · `presence` · `group` · `chat` 
     ...
   },
   message: {
-    messageid: string,     // (or `id`) — matches the id returned by the /send/* call for that message
+    id: string,            // the COMPOSITE `{owner}:{messageid}` form — this is the id to store/reply/react with
+    messageid: string,     // the BARE short id (e.g. "3A40A04655D8BD2F9164") — matches the id returned by the /send/* call for that message
     chatid: string,        // number@s.whatsapp.net (or id@g.us for groups), or an @lid value — see gotcha below
+    chatlid?: string,      // the chat's @lid counterpart, when one exists
     sender: string,        // may be an @lid JID, not a phone number
     sender_pn: string,     // dedicated phone-number field — prefer this over `sender`/`chatid` for the OTHER party, EXCEPT on fromMe (see below)
+    sender_lid?: string,
+    senderName?: string,   // sender's display name
     owner: string,         // same instance-number field again
     fromMe: bool,
     isGroup: bool,
+    groupName?: string,
     type: string,          // often generic "media" — real kind is in mediaType
+    messageType?: string,  // the WhatsApp-level type, e.g. "Conversation", "ButtonsResponseMessage"
     mediaType?: string,    // ptt/audio/image/video/document/sticker
     text?: string,
-    body?: string,
     content?: string,
-    caption?: string,
-    timestamp: int,        // seconds or ms — check magnitude (>1e12 = ms)
+    edited: string,        // "" on a normal message; the ORIGINAL message's bare `messageid` on an edit — see "Message edit (inbound)" below
+    quoted: string,        // bare `messageid` of the quoted/replied-to message — see gotcha below
+    reaction: string,
+    vote: string,          // also carries a tapped button/list choice's display text — see below
+    buttonOrListid: string,
+    convertOptions: string,
+    pinned?: bool,
+    status?: string,       // Queued / Sent / Delivered / Read / Failed ...
+    source?: string,       // originating platform
+    wasSentByApi?: bool,   // true when this instance's own /send/* call produced it — also available as the `wasSentByApi` webhook excludeMessages filter
+    track_id?: string,
+    track_source?: string,
+    messageTimestamp: int, // ms since epoch (e.g. 1789861845000) — this is the field production payloads carry
     ...
   }
 }
 ```
+
+> An earlier revision of this block listed `timestamp`, `body` and `caption` on
+> `message`. A later raw-payload capture (plus the repo's own
+> `uazapi-openapi.json` `Message` schema) shows `messageTimestamp` and no
+> `body`/`caption` key. Read defensively — prefer `messageTimestamp ?? timestamp`
+> and check magnitude (`> 1e12` = ms) until this is re-confirmed on your own
+> instance/plan.
 
 **Gotcha — the top-level, `chat.owner`, and `message.owner` fields are all the
 same thing: the WhatsApp instance/account's own number**, confirmed identical
@@ -524,6 +558,59 @@ reconstruct it yourself: `` `${message.owner}:${message.quoted}` ``.
 Confirmed missing this reconstruction step causes "find quoted message"
 lookups to silently return nothing on every reply, even though the parent
 message is in fact on file.
+
+**Message edit (inbound) — confirmed against two consecutive production
+payloads.** When a user edits a message they already sent, the edit does NOT
+arrive as an update to the original. It arrives as a **brand-new `messages`
+event with its own `messageid`**, carrying the full new text. `messageType`
+stays `"Conversation"` and `type` stays `"text"` — there is no edit-specific
+message/protocol type on this event. The only signal is the `message.edited`
+field:
+
+- normal message → `"edited": ""` (empty string, always present)
+- edit → `"edited"` holds the **original message's bare `messageid`** (same
+  bare, non-composite form as `quoted` — reconstruct with
+  `` `${message.owner}:${message.edited}` `` to look the original up)
+
+Observed pair, 7 seconds apart:
+
+```jsonc
+// original
+{ "messageid": "3A40A04655D8BD2F9164", "text": "22,00 torta pic",
+  "edited": "", "messageTimestamp": 1789861845000 }
+
+// the edit — new messageid, new event
+{ "messageid": "3AA7FE709C07B8266BA8", "text": "22,00 torta pix",
+  "edited": "3A40A04655D8BD2F9164", "messageTimestamp": 1789861852000 }
+```
+
+**Gotcha — dedupe-by-`messageid` is structurally blind to edits.** The standard
+inbound dedupe (see Important Notes below, on deduping the `fromMe` echo) keys
+off `message.messageid`/`message.id`; an edit has a *different* id, so it sails
+straight through and looks like a completely new message. Any handler with a
+side effect — create a record, book an expense, open a ticket, reply to the
+user — fires **twice** when someone fixes a typo. WhatsApp allows editing for
+roughly 15 minutes, so the edit can land long after the original was processed
+*and* answered. To handle it: branch on `edited !== ""` before your normal
+new-message path, resolve the original by its bare id, and update-in-place
+instead of inserting.
+
+The OpenAPI `Message` schema does carry `edited`, but describes it as
+"Histórico de edições da mensagem" — production shows it is not a history, just
+the single original `messageid`.
+
+Scope of this evidence: the observed pair was one edit on one chat; it does not
+establish whether `fromMe: true` (edits made from the linked phone or via
+`POST /message/edit`) behaves identically. `POST /message/edit` is documented to
+generate a new id for the edited message too, which is consistent — but verify
+the direction you actually depend on.
+
+**The events list above is the short set.** `uazapi-openapi.json` documents
+more, notably `messages_update` (fired for deletes and status changes) plus
+`history`, `newsletter_messages`, `call`, `contacts`, `groups`, `labels`,
+`chats`, `chat_labels`, `blocks`, `sender`. An inbound edit arrives on
+`messages`, not `messages_update` — but if you subscribe only to `messages`
+you will miss delete/status updates entirely.
 
 ---
 
@@ -605,6 +692,105 @@ The `message` object uses `type` as the discriminator: `"text"`, `"image"`, `"vi
 
 ---
 
+## API v2 (per inbox)
+
+Same server and same token as v1 (`https://{subdomain}.uazapi.com`). The
+official v2 docs are published as **"Orkesio API"**: guide
+`https://docs.orkesio.com/llms.txt`, contract
+`https://docs.orkesio.com/openapi-bundled.json` (v1 contract:
+`https://docs.uazapi.com/openapi-bundled.json`). Both are 3.1.8 and are the
+specs bundled with the CLI (`npm run update-specs` refreshes them).
+
+### Authentication
+
+```
+token: <instance_token>     ← the same token as v1
+inboxid: <inbox_id>         ← required on every inbox route (send, search, webhooks, connect)
+Content-Type: application/json
+```
+
+- **Missing `inboxid`** → `400 {"error":"invalid_request","field":"inboxid","inboxes":[{inbox_id, account, name, channel}], ...}`. The error itself lists the inboxes the token opens, so it is a quick way to find the id.
+- `GET /access/me` (only `token`) → `{ id, name, principal, level, inbox_id, inboxes }`. This is the documented way to discover the inbox id.
+- The inbox id is the same value v1 shows as the instance id (e.g. `/status` → `checked_instance.id`).
+- Admin routes (`/inbox/create`, `/inbox/all`, `/admin/*`) use `admintoken`.
+- Never `Authorization: Bearer` → `401`.
+
+### Conventions that changed from v1
+
+- Fields are `snake_case`. The destination is `to` / `chat_id`, not `number`. Either takes a bare number with country code, a JID, a LID, a group or a channel.
+- Errors are always `{error, message}` with stable codes: `invalid_request`, `unauthorized`, `unsupported_for_channel`, `disconnected` (503), `rate_limited` (429), `send_failed`.
+- Bodies reject unknown fields: `400 corpo inválido: json: unknown field "x"`. Sending a v1 field name (`number`, `presence`, `delay`) to a v2 route fails loudly instead of being ignored.
+- `POST /messages` is one route for every message type (`type` + that type's fields loose in the body). On WhatsApp Web it is **queued by default**: the reply comes back at once with `status: "queued"`. Delivery and failure arrive later in the `message.status` event. Send `"options": {"async": false}` to wait for the send.
+
+### POST /chats/presence — "digitando…" / "gravando áudio…"
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `chat_id` | string | yes | `chat.id` or just the number with country code; groups by their id |
+| `state` | enum | yes | `typing` · `recording` · `paused` |
+| `duration_ms` | integer | no | 1–300000. Omitted or above the max = 5 minutes |
+
+**Response:** `202` with no body.
+
+Behavior:
+- The server **renews the indicator itself** every 12–18 s until `duration_ms` runs out, so the caller needs no keepalive loop.
+- It stops early when the inbox sends a message in that chat, or on `state: paused`.
+- A new request in the same chat replaces the previous one.
+- One call when work starts is enough. Send `paused` only if the work ends **without** a reply.
+- v1 equivalent: `POST /message/presence` `{number, presence: composing|recording|paused, delay}`. There, `composing` → `typing` and `delay` → `duration_ms`.
+
+### v1 → v2 route map
+
+Generated from the `x-uazapi.routes` field of the v2 contract. Run `uazapi search-docs "<v1 route>"` to see both sides and the list of changes.
+
+| v1 | v2 | operationId |
+|----|----|-------------|
+| `POST /chat/avatar` | `GET /chats/{chat_id}/picture` | getChatPicture |
+| `POST /chat/block` | `PUT /blocks` | blockContact |
+| `POST /chat/block` | `DELETE /blocks/{contact_id}` | unblockContact |
+| `GET /chat/blocklist` | `GET /blocks` | listBlocks |
+| `POST /chat/check` | `POST /numbers/check` | checkNumbers |
+| `POST /chat/delete` | `DELETE /chats/{chat_id}` | deleteChat |
+| `POST /chat/details`, `POST /chat/notes` | `GET /chats/{chat_id}` | getChat |
+| `POST /chat/details` | `GET /leads/{lead_id}` | getLead |
+| `POST /chat/editLead`, `POST /chat/archive`, `POST /chat/pin`, `POST /chat/mute` … | `PATCH /chats` | updateChat |
+| `POST /chat/editLead` | `PATCH /leads` | updateLead |
+| `POST /chat/find` | `GET /chats` | listChats |
+| `POST /chat/find` | `GET /leads` | listLeads |
+| `POST /chat/notes/refresh` | `POST /chats/notes/refresh` | refreshChatNotes |
+| `GET /chat/totalcount` | `GET /chats/count` | countChats |
+| `POST /group/info`, `GET /group/invitelink/{groupJID}` | `GET /groups/{group_id}` | getGroup |
+| `GET /group/list`, `POST /group/list` | `GET /groups` | listGroups |
+| `POST /instance/connect` | `POST /inbox/connect` | connectMyInbox |
+| `GET /instance/status` | `GET /inbox/status` | getMyInbox |
+| `GET /instance/status` | `GET /leads/fields` | getLeadFields |
+| `GET /message/activity` | `GET /messages/activity` | getMessageActivity |
+| `GET /message/async` | `GET /messages/queue` | getSendQueue |
+| `DELETE /message/async` | `DELETE /messages/queue` | clearSendQueue |
+| `POST /message/delete` | `DELETE /messages/{message_id}` | deleteMessage |
+| `POST /message/download` | `POST /messages/media` | downloadMessageMedia |
+| `POST /message/edit` | `PATCH /messages` | editMessage |
+| `POST /message/find` | `GET /messages` | listMessages |
+| `POST /message/find` | `GET /status-posts` | listStatusPosts |
+| `POST /message/history-sync` | `POST /chats/history-sync` | requestChatHistory |
+| `POST /message/markread` | `POST /messages/read` | markMessagesRead |
+| `POST /message/payment/status` | `PATCH /messages/payment` | updatePaymentStatus |
+| `POST /message/pin` | `POST /messages/pin` | pinMessage |
+| `POST /message/presence` | `POST /chats/presence` | sendChatPresence |
+| `POST /message/react` | `POST /messages/reactions` | reactToMessage |
+| `POST /message/reload` | `POST /messages/reload` | reloadMessage |
+| `POST /message/status` | `GET /messages/{message_id}/receipts` | getMessageReceipts |
+| `POST /send/status` | `POST /status-posts` | postStatus |
+| `POST /send/text`, `POST /send/media`, `POST /send/location`, `POST /send/contact` … | `POST /messages` | sendMessage |
+| `GET /webhook` | `GET /webhooks` | listWebhooks |
+| `POST /webhook (action: add)` | `POST /webhooks` | createWebhook |
+| `POST /webhook (action: delete)` | `DELETE /webhooks/{webhook_id}` | deleteWebhook |
+| `POST /webhook (action: update)` | `PATCH /webhooks` | updateWebhook |
+| `GET /webhook/errors` | `GET /webhooks/{webhook_id}/failures` | listWebhookFailures |
+| `POST /webhook/resend` | `POST /webhooks/resends` | resendWebhookFailures |
+
+---
+
 ## HTTP Status Codes
 
 | Code | Meaning |
@@ -630,6 +816,6 @@ The `message` object uses `type` as the discriminator: `"text"`, `"image"`, `"vi
 - `POST /message/download` returns the file content in a field named **`base64Data`**, not `base64`. Reading `response.base64` silently returns `undefined` on every call, which reads as "download always fails" — confirmed against a real production integration where this was the entire bug behind "can't play received audio"
 - Voice notes (`ptt`/`audio` messages): `generate_mp3` defaults to `true` server-side (mp3 out), but pass it explicitly if a caller elsewhere in your stack might flip it — raw `ogg/opus` has no decoder in Safari/iOS/WebKit `<audio>`, so a web player would show `0:00 / 0:00` and refuse to play
 - **`fromMe` webhook events (message sent from the linked phone/app itself, not via the API): `sender`/`sender_pn` identify the WhatsApp account owner (whoever sent it), NOT the other party in the chat.** The conversation partner is only available via `message.chatid` / `chat.phone`. Resolving "who is this message with" using `sender_pn` (the normally-correct field for inbound messages) silently attaches every app-sent message to the account owner's own contact/conversation instead of the real recipient — confirmed against a real integration where messages sent from the phone app all landed in a "chat with myself" thread instead of the actual contact. When building any inbound-message handler: branch the phone/JID resolution on `fromMe` — use `chatid`/`chat.phone` when true, `sender_pn`/`sender` when false.
-- Webhooks fire for **both** directions: a message sent through your own API call to `/send/*` also arrives back through the webhook as a `fromMe: true` event (an echo), in addition to messages actually typed into the linked phone's WhatsApp app. If you already record the message when your code calls `/send/*`, dedupe the `fromMe` webhook echo against it — `message.messageid`/`message.id` matches the `id` your `/send/*` call got back in its response. There's no dedicated event field to tell "echo of my own API send" apart from "sent from the phone app"; both look identical (`fromMe: true`) and only the dedupe-by-id (or absence thereof) distinguishes them.
+- Webhooks fire for **both** directions: a message sent through your own API call to `/send/*` also arrives back through the webhook as a `fromMe: true` event (an echo), in addition to messages actually typed into the linked phone's WhatsApp app. If you already record the message when your code calls `/send/*`, dedupe the `fromMe` webhook echo against it — `message.messageid`/`message.id` matches the `id` your `/send/*` call got back in its response. There's no dedicated event field to tell "echo of my own API send" apart from "sent from the phone app"; both look identical (`fromMe: true`) and only the dedupe-by-id (or absence thereof) distinguishes them. **Note the limit of this dedupe: it cannot detect an edited message**, which arrives as a new event with a new id — check `message.edited` as well, see the Webhook section's "Message edit (inbound)" note.
 - **The JID(LID)-vs-PN field duality is systemic across the whole API, not just messages.** Confirmed on both the messages webhook (`sender`/`sender_pn`) and `/group/info` (`OwnerJID`/`OwnerPN`, `Participants[].JID`/`PhoneNumber`) — WhatsApp's LID privacy rollout means any field literally named `JID` (or ending in `JID` without a `PN` counterpart) may be a non-dialable LID (`...@lid`), not a phone number. Whenever you need an actual phone number — to look up a user in your own DB, to call `/chat/check`, or to send a DM — use the sibling field ending in `PN`/`PhoneNumber`, never the raw `JID`. Assume any new endpoint returning identity info follows the same pattern until proven otherwise.
 - **`/group/*` and invite-code request bodies use lowercase `groupjid`/`invitecode`**, not the `groupJid`/`inviteCode` casing you'd guess from the rest of the API (confirmed against the OpenAPI schema for every group/invite endpoint). The backend looks like a Go service and case-insensitive JSON unmarshaling may paper over the mismatch, but don't rely on that — use the documented lowercase key.
