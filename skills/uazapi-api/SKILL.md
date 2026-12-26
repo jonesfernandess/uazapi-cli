@@ -1,6 +1,6 @@
 ---
 name: uazapi-api
-description: UAZAPI REST API reference for building WhatsApp integrations and agents. Complete endpoint contracts — method, URL, headers, request body fields (types, required/optional, valid values), and response shapes. Enough to implement in any language or framework.
+description: UAZAPI REST API reference for building WhatsApp integrations and agents (API 3.1.8 — v1 instance routes and v2 inbox routes with the `inboxid` header). Complete endpoint contracts — method, URL, headers, request body fields (types, required/optional, valid values), and response shapes. Enough to implement in any language or framework.
 version: 1.0.0
 author: Jones Fernandes
 license: MIT
@@ -14,6 +14,14 @@ metadata:
 # UAZAPI REST API — Integration Reference
 
 Complete API contracts for building WhatsApp integrations. Covers authentication, endpoint contracts, request/response shapes, and critical rules.
+
+> **Two API generations run on the same server (3.1.8, Dec/2026).** Everything
+> below is **v1** (per-instance routes: `/send/text`, `/message/presence`…,
+> header `token` only) and keeps working. **v2** (per-inbox routes: `/messages`,
+> `/chats/presence`…, headers `token` **and** `inboxid`) is documented in the
+> "API v2 (per inbox)" section near the end. A route that answers
+> `400 "Falta o header inboxid"` is a v2 route. `uazapi search-docs` searches
+> both and tags each hit `v1`/`v2`.
 
 ## Base URL and Authentication
 
@@ -263,7 +271,7 @@ the confirmed inbound payload shape once the recipient taps a choice.
 | POST | `/message/edit` | `{ id: str, text: str }` — sending an edit; for the RECEIVING side (the `edited` field on inbound webhooks) see the Webhook section's "Message edit (inbound)" note |
 | POST | `/message/react` | `{ number: str, id: str, text: str }` — empty string removes reaction |
 | POST | `/message/markread` | `{ id: [str] }` — array of full IDs |
-| POST | `/message/presence` | `{ number: str, presence: "composing" \| "recording" \| "paused", delay?: int }` |
+| POST | `/message/presence` | `{ number: str, presence: "composing" \| "recording" \| "paused", delay?: int }` — v2: `POST /chats/presence`, see "API v2 (per inbox)" |
 | POST | `/message/pin` | `{ id: str, duration: int }` — days: 1, 7, 30; 0 to unpin |
 | GET | `/message/async` | — list async queue |
 | DELETE | `/message/async` | — clear async queue |
@@ -681,6 +689,105 @@ The `message` object uses `type` as the discriminator: `"text"`, `"image"`, `"vi
 |--------|----------|------|
 | GET | `/labels` | — |
 | POST | `/label/edit` | `{ name: str, color?: int, id?: str }` — omit `id` to create; include to update |
+
+---
+
+## API v2 (per inbox)
+
+Same server and same token as v1 (`https://{subdomain}.uazapi.com`). The
+official v2 docs are published as **"Orkesio API"**: guide
+`https://docs.orkesio.com/llms.txt`, contract
+`https://docs.orkesio.com/openapi-bundled.json` (v1 contract:
+`https://docs.uazapi.com/openapi-bundled.json`). Both are 3.1.8 and are the
+specs bundled with the CLI (`npm run update-specs` refreshes them).
+
+### Authentication
+
+```
+token: <instance_token>     ← the same token as v1
+inboxid: <inbox_id>         ← required on every inbox route (send, search, webhooks, connect)
+Content-Type: application/json
+```
+
+- **Missing `inboxid`** → `400 {"error":"invalid_request","field":"inboxid","inboxes":[{inbox_id, account, name, channel}], ...}`. The error itself lists the inboxes the token opens, so it is a quick way to find the id.
+- `GET /access/me` (only `token`) → `{ id, name, principal, level, inbox_id, inboxes }`. This is the documented way to discover the inbox id.
+- The inbox id is the same value v1 shows as the instance id (e.g. `/status` → `checked_instance.id`).
+- Admin routes (`/inbox/create`, `/inbox/all`, `/admin/*`) use `admintoken`.
+- Never `Authorization: Bearer` → `401`.
+
+### Conventions that changed from v1
+
+- Fields are `snake_case`. The destination is `to` / `chat_id`, not `number`. Either takes a bare number with country code, a JID, a LID, a group or a channel.
+- Errors are always `{error, message}` with stable codes: `invalid_request`, `unauthorized`, `unsupported_for_channel`, `disconnected` (503), `rate_limited` (429), `send_failed`.
+- Bodies reject unknown fields: `400 corpo inválido: json: unknown field "x"`. Sending a v1 field name (`number`, `presence`, `delay`) to a v2 route fails loudly instead of being ignored.
+- `POST /messages` is one route for every message type (`type` + that type's fields loose in the body). On WhatsApp Web it is **queued by default**: the reply comes back at once with `status: "queued"`. Delivery and failure arrive later in the `message.status` event. Send `"options": {"async": false}` to wait for the send.
+
+### POST /chats/presence — "digitando…" / "gravando áudio…"
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `chat_id` | string | yes | `chat.id` or just the number with country code; groups by their id |
+| `state` | enum | yes | `typing` · `recording` · `paused` |
+| `duration_ms` | integer | no | 1–300000. Omitted or above the max = 5 minutes |
+
+**Response:** `202` with no body.
+
+Behavior:
+- The server **renews the indicator itself** every 12–18 s until `duration_ms` runs out, so the caller needs no keepalive loop.
+- It stops early when the inbox sends a message in that chat, or on `state: paused`.
+- A new request in the same chat replaces the previous one.
+- One call when work starts is enough. Send `paused` only if the work ends **without** a reply.
+- v1 equivalent: `POST /message/presence` `{number, presence: composing|recording|paused, delay}`. There, `composing` → `typing` and `delay` → `duration_ms`.
+
+### v1 → v2 route map
+
+Generated from the `x-uazapi.routes` field of the v2 contract. Run `uazapi search-docs "<v1 route>"` to see both sides and the list of changes.
+
+| v1 | v2 | operationId |
+|----|----|-------------|
+| `POST /chat/avatar` | `GET /chats/{chat_id}/picture` | getChatPicture |
+| `POST /chat/block` | `PUT /blocks` | blockContact |
+| `POST /chat/block` | `DELETE /blocks/{contact_id}` | unblockContact |
+| `GET /chat/blocklist` | `GET /blocks` | listBlocks |
+| `POST /chat/check` | `POST /numbers/check` | checkNumbers |
+| `POST /chat/delete` | `DELETE /chats/{chat_id}` | deleteChat |
+| `POST /chat/details`, `POST /chat/notes` | `GET /chats/{chat_id}` | getChat |
+| `POST /chat/details` | `GET /leads/{lead_id}` | getLead |
+| `POST /chat/editLead`, `POST /chat/archive`, `POST /chat/pin`, `POST /chat/mute` … | `PATCH /chats` | updateChat |
+| `POST /chat/editLead` | `PATCH /leads` | updateLead |
+| `POST /chat/find` | `GET /chats` | listChats |
+| `POST /chat/find` | `GET /leads` | listLeads |
+| `POST /chat/notes/refresh` | `POST /chats/notes/refresh` | refreshChatNotes |
+| `GET /chat/totalcount` | `GET /chats/count` | countChats |
+| `POST /group/info`, `GET /group/invitelink/{groupJID}` | `GET /groups/{group_id}` | getGroup |
+| `GET /group/list`, `POST /group/list` | `GET /groups` | listGroups |
+| `POST /instance/connect` | `POST /inbox/connect` | connectMyInbox |
+| `GET /instance/status` | `GET /inbox/status` | getMyInbox |
+| `GET /instance/status` | `GET /leads/fields` | getLeadFields |
+| `GET /message/activity` | `GET /messages/activity` | getMessageActivity |
+| `GET /message/async` | `GET /messages/queue` | getSendQueue |
+| `DELETE /message/async` | `DELETE /messages/queue` | clearSendQueue |
+| `POST /message/delete` | `DELETE /messages/{message_id}` | deleteMessage |
+| `POST /message/download` | `POST /messages/media` | downloadMessageMedia |
+| `POST /message/edit` | `PATCH /messages` | editMessage |
+| `POST /message/find` | `GET /messages` | listMessages |
+| `POST /message/find` | `GET /status-posts` | listStatusPosts |
+| `POST /message/history-sync` | `POST /chats/history-sync` | requestChatHistory |
+| `POST /message/markread` | `POST /messages/read` | markMessagesRead |
+| `POST /message/payment/status` | `PATCH /messages/payment` | updatePaymentStatus |
+| `POST /message/pin` | `POST /messages/pin` | pinMessage |
+| `POST /message/presence` | `POST /chats/presence` | sendChatPresence |
+| `POST /message/react` | `POST /messages/reactions` | reactToMessage |
+| `POST /message/reload` | `POST /messages/reload` | reloadMessage |
+| `POST /message/status` | `GET /messages/{message_id}/receipts` | getMessageReceipts |
+| `POST /send/status` | `POST /status-posts` | postStatus |
+| `POST /send/text`, `POST /send/media`, `POST /send/location`, `POST /send/contact` … | `POST /messages` | sendMessage |
+| `GET /webhook` | `GET /webhooks` | listWebhooks |
+| `POST /webhook (action: add)` | `POST /webhooks` | createWebhook |
+| `POST /webhook (action: delete)` | `DELETE /webhooks/{webhook_id}` | deleteWebhook |
+| `POST /webhook (action: update)` | `PATCH /webhooks` | updateWebhook |
+| `GET /webhook/errors` | `GET /webhooks/{webhook_id}/failures` | listWebhookFailures |
+| `POST /webhook/resend` | `POST /webhooks/resends` | resendWebhookFailures |
 
 ---
 

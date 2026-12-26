@@ -12,7 +12,8 @@
     "postbuild": "node -e \"if(process.platform!=='win32'){require('child_process').execSync('chmod +x dist/cli.js')}\"",
     "dev": "tsx src/cli.ts",
     "start": "node dist/cli.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "update-specs": "node scripts/update-specs.mjs"
   },
   "dependencies": {
     "@clack/prompts": "^1.1.0",
